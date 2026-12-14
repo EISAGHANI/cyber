@@ -5,12 +5,12 @@
 - Ed is writing this code which thousands of students will clone; they will then follow the steps to deploy
 - Students may be on Windows PC, Mac or Linux; the instructions needs to work on all systems
 - This project is called Cybersecurity Analyzer - it runs an Agent
-- The project will be deployed locally with npm and uv run (working), also locally as a single Docker container (working), to Azure Container App (working), and to GCP Cloud Run (not started)
+- The project will be deployed locally with npm and uv run (working), also locally as a single Docker container (working), to Azure Container App (working), and to GCP Cloud Run (Terraform written; image build/push step needs reconciling with the guide — see Known Issues)
 - The project root is ~/projects/cyber
 - There is a .env file in the project root; you may not be able to see it for security reasons, but it's there, with OPENAI_API_KEY and SEMGREP_APP_TOKEN
 
 ## Project Overview
-Cybersecurity Analyzer - A web application for analyzing Python code for security vulnerabilities using AI-powered analysis with OpenAI and Semgrep.
+Cybersecurity Analyzer - A web application for analyzing Python and C# (.NET) code for security vulnerabilities using AI-powered analysis with OpenAI and Semgrep.
 
 **Educational Purpose**: This project serves as a teaching tool for students learning cloud deployment on Azure and Google Cloud Platform. Students will gain hands-on experience deploying containerized applications using modern serverless platforms.
 
@@ -22,7 +22,15 @@ Cybersecurity Analyzer - A web application for analyzing Python code for securit
 - **Backend**: FastAPI with Python 3.12
   - Located in `backend/`
   - Runs on port 8000
-  - Uses OpenAI Agents SDK with Semgrep MCP server
+  - Uses OpenAI Agents SDK with Semgrep's built-in MCP server (`semgrep mcp`, stdio), filtered to the `semgrep_scan` tool only (`backend/mcp_servers.py`)
+  - Submitted code is written to a temp file (with the right extension) and that path is passed to `semgrep_scan`; the file is deleted afterwards
+- **Multi-language support** (`backend/context.py`)
+  - Supported languages: Python and C# (.NET); the `LANGUAGES` map is designed to be extended
+  - `POST /api/analyze` accepts `code`, optional `language` (`python`, `csharp`, `auto`) and optional `filename`
+  - Language is resolved from the explicit value, then the filename extension (`.cs`, `.csx`, `.cshtml`, `.razor`, `.csproj`, `.config`, `.py`), then by sniffing the code; default is Python
+  - C# gets extra .NET-specific guidance in the agent instructions (`DOTNET_SECURITY_GUIDANCE`)
+- **UI**: Dark-mode, IDE-style interface with language selection, code editor, file upload and results panel
+- **Sample vulnerable files** in the repo root for testing: `airline.py` (Python) and `AirlineController.cs` (C#)
 
 ## Key Technical Decisions
 
@@ -32,11 +40,12 @@ Cybersecurity Analyzer - A web application for analyzing Python code for securit
 - Single container exposes port 8000 for both API and static files
 - Optimized for Google Cloud Run and Azure Container Instances
 
-### MCP Version Pinning (July 31, 2025)
-- **Issue**: MCP library updated from 1.12.2 to 1.12.3 on July 31, 2025
-- **Breaking Change**: FastMCP no longer accepts `version` parameter in constructor
-- **Solution**: Pin MCP to version 1.12.2 in `pyproject.toml` and use `uvx --with mcp==1.12.2` when launching semgrep-mcp
-- **Reason**: semgrep-mcp v0.4.1 still passes the `version` parameter, causing TypeError with MCP 1.12.3
+### Semgrep MCP Server
+- **Current approach**: Semgrep's own built-in MCP server, launched as `semgrep mcp` (requires `semgrep>=1.139.0`, a dependency in `pyproject.toml`)
+- In Docker, Semgrep is also installed as a tool with `uv tool install semgrep`
+- `SEMGREP_APP_TOKEN` is passed through to the server's environment
+- **History**: Previously used the standalone `semgrep-mcp` package via `uvx --with mcp==1.12.2`, because semgrep-mcp v0.4.1 broke with MCP 1.12.3 (FastMCP dropped the `version` constructor parameter). That approach has been replaced.
+- `mcp==1.12.2` is still pinned in `pyproject.toml`; it may no longer be required now that the standalone package isn't used
 
 ## Development Setup
 
@@ -84,7 +93,8 @@ docker stop cyber-analyzer
 
 ## Known Issues & Workarounds
 
-1. **MCP Version Compatibility**: Must use MCP 1.12.2 until semgrep-mcp is updated to remove the `version` parameter from FastMCP initialization.
+1. **GCP Terraform no longer builds the image**: The Nov 2026 change removed the `docker_image` / `docker_registry_image` resources (and the Docker provider config) from `terraform/gcp/main.tf`. Cloud Run now expects the image to already exist at `${region}-docker.pkg.dev/${project_id}/${service_name}/${service_name}:${docker_image_tag}`. However, `week3/day2.part2.md` still tells students to just `terraform apply` and to `terraform taint docker_image.app` / `docker_registry_image.app` — those steps no longer match. Either restore the build resources or add an explicit build-and-push step (e.g. `docker build --platform linux/amd64` + `docker push`, or `gcloud builds submit`) to the guide. The `docker` provider is still listed in `required_providers` but unused.
+2. **Leftover MCP pin**: `mcp==1.12.2` is still pinned in `backend/pyproject.toml` from the old semgrep-mcp workaround; check whether it can be relaxed.
 
 ## Testing & Quality
 - Run `npm run lint` in frontend for linting
@@ -92,7 +102,9 @@ docker stop cyber-analyzer
 - Backend uses `uv` for dependency management
 
 ## Future Considerations
-- Monitor semgrep-mcp updates for compatibility with MCP 1.12.3+
+- Revisit the `mcp==1.12.2` pin now that the built-in `semgrep mcp` server is used
+- Add more languages via the `LANGUAGES` / `EXTENSION_TO_LANGUAGE` maps in `backend/context.py`
+- Consider moving the sample vulnerable files (`airline.py`, `AirlineController.cs`) into a `samples/` folder
 - Consider adding automated tests
 - May need to adjust Docker health check timeout for cloud deployments
 
@@ -133,7 +145,11 @@ docker stop cyber-analyzer
 - Basic Terraform concepts
 - Container fundamentals
 
-### Current Status (Updated July 31, 2025)
+### Current Status (Updated December 14, 2026)
+- ✅ **Multi-language support** - C# (.NET) added alongside Python, with a dark-mode IDE-style UI (Nov 26, 2026)
+- ✅ **Semgrep MCP** - Switched to Semgrep's built-in `semgrep mcp` server
+- 🟡 **GCP Cloud Run** - Terraform in `terraform/gcp/` (APIs, Artifact Registry, Cloud Run with 1 CPU / 2Gi, public invoker); image build/push needs to be reconciled with the student guide (see Known Issues)
+- ✅ **Lint / typecheck** - `npm run lint` and `tsc --noEmit` pass cleanly
 - ✅ **Azure deployment completed** - Application successfully deployed to Azure Container Apps
 - ✅ **Docker image optimized** - Multi-stage build with ARM64→AMD64 cross-compilation for cloud compatibility
 - ✅ **Terraform deployment pipeline** - Working infrastructure-as-code setup with Azure workspace
