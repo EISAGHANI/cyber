@@ -1,6 +1,6 @@
 # Day 2 Part 2: Google Cloud Platform
 
-This guide will deploy the Cybersecurity Analyzer to Google Cloud Run using Terraform. The deployment will automatically build your Docker image, push it to Google Container Registry, and deploy it as a serverless container application.
+This guide will deploy the Cybersecurity Analyzer to Google Cloud Run using Terraform. You'll build your Docker image, push it to Google Artifact Registry, and deploy it as a serverless container application.
 
 ## Prerequisites
 
@@ -55,8 +55,12 @@ export $(cat .env | xargs)
 # Set your GCP Project ID (replace with your actual ID)
 export TF_VAR_project_id="cyber-analyzer-123456"
 
+# Set your region (us-central1 is the default used by Terraform)
+export TF_VAR_region="us-central1"
+
 # Verify they're loaded
 echo "Project ID: $TF_VAR_project_id"
+echo "Region: $TF_VAR_region"
 echo "OpenAI key loaded: ${OPENAI_API_KEY:0:8}..."
 echo "Semgrep token loaded: ${SEMGREP_APP_TOKEN:0:8}..."
 ```
@@ -72,8 +76,12 @@ Get-Content .env | ForEach-Object {
 # Set your GCP Project ID (replace with your actual ID)
 $env:TF_VAR_project_id = "cyber-analyzer-123456"
 
+# Set your region (us-central1 is the default used by Terraform)
+$env:TF_VAR_region = "us-central1"
+
 # Verify they're loaded
 Write-Host "Project ID: $env:TF_VAR_project_id"
+Write-Host "Region: $env:TF_VAR_region"
 Write-Host "OpenAI key loaded: $($env:OPENAI_API_KEY.Substring(0,8))..."
 Write-Host "Semgrep token loaded: $($env:SEMGREP_APP_TOKEN.Substring(0,8))..."
 ```
@@ -123,8 +131,8 @@ gcloud auth application-default login
 # Align the quota project (prevents warning messages)
 gcloud auth application-default set-quota-project $TF_VAR_project_id
 
-# Configure Docker to use gcloud credentials (required for pushing images)
-gcloud auth configure-docker
+# Configure Docker to push to Artifact Registry in your region
+gcloud auth configure-docker us-central1-docker.pkg.dev
 
 # Verify authentication
 gcloud config list
@@ -132,44 +140,117 @@ gcloud config list
 
 Make sure the project shown matches your PROJECT_ID.
 
-> **Note**: When running `gcloud auth configure-docker`, you'll be asked to update your Docker config. Type 'Y' to confirm.
+> **Note**: When running `gcloud auth configure-docker`, you'll be asked to update your Docker config. Type 'Y' to confirm. If you chose a different region in Step 2, use that region in place of `us-central1` (for example `europe-west1-docker.pkg.dev`).
 
 ---
 
 ## Step 5: Deploy to Cloud Run
 
-Now let's deploy everything with a single command:
+Deployment happens in three parts:
+
+1. **Create the Artifact Registry repository** (where your Docker image will live)
+2. **Build and push your Docker image** to that repository
+3. **Deploy the Cloud Run service** that runs the image
+
+The order matters: Cloud Run can only start once the image exists in the registry, and the image can only be pushed once the registry exists.
+
+All commands in this step are run from the `terraform/gcp` directory.
+
+### Step 5a: Create the Artifact Registry Repository
+
+Use Terraform's `-target` option to create just the APIs and the registry first:
 
 On a Mac/Linux:
 
 ```bash
-# Plan the deployment (see what will be created)
+terraform apply \
+  -target="google_project_service.artifactregistry" \
+  -target="google_project_service.cloudrun" \
+  -target="google_artifact_registry_repository.app"
+```
+
+On a PC:
+
+```powershell
+terraform apply -target="google_project_service.artifactregistry" -target="google_project_service.cloudrun" -target="google_artifact_registry_repository.app"
+```
+
+Type `yes` when prompted. Terraform will print a warning that "resource targeting is in effect": that's expected here, because we're deliberately creating only part of the infrastructure.
+
+### Step 5b: Build and Push the Docker Image
+
+First, set the full image name. It follows the pattern `REGION-docker.pkg.dev/PROJECT_ID/REPOSITORY/IMAGE:TAG`:
+
+On a Mac/Linux:
+
+```bash
+export IMAGE="${TF_VAR_region}-docker.pkg.dev/${TF_VAR_project_id}/cyber-analyzer/cyber-analyzer:latest"
+echo $IMAGE
+```
+
+On a PC:
+
+```powershell
+$env:IMAGE = "$($env:TF_VAR_region)-docker.pkg.dev/$($env:TF_VAR_project_id)/cyber-analyzer/cyber-analyzer:latest"
+Write-Host $env:IMAGE
+```
+
+Now build the image and push it. The `../..` points Docker at the project root, where the `Dockerfile` lives.
+
+On a Mac/Linux:
+
+```bash
+docker build --platform linux/amd64 -t $IMAGE ../..
+docker push $IMAGE
+```
+
+On a PC:
+
+```powershell
+docker build --platform linux/amd64 -t $env:IMAGE ../..
+docker push $env:IMAGE
+```
+
+> **Why `--platform linux/amd64`?** Cloud Run runs on AMD64 (Intel/AMD) machines. On an Apple Silicon Mac, Docker builds ARM64 images by default, which won't run on Cloud Run. This flag makes the build work everywhere. It's a bit slower on Apple Silicon, but the image will run in the cloud.
+
+The build takes a few minutes the first time. When the push finishes, you can confirm the image is in the registry:
+
+```bash
+gcloud artifacts docker images list us-central1-docker.pkg.dev/$TF_VAR_project_id/cyber-analyzer
+```
+
+(On a PC, replace `$TF_VAR_project_id` with `$env:TF_VAR_project_id`.)
+
+### Step 5c: Deploy the Cloud Run Service
+
+Now that the image is in place, deploy everything else. First, preview the plan:
+
+On a Mac/Linux:
+
+```bash
 terraform plan \
   -var="openai_api_key=$OPENAI_API_KEY" \
   -var="semgrep_app_token=$SEMGREP_APP_TOKEN"
 ```
 
-On PC:
+On a PC:
 
 ```powershell
 terraform plan -var ("openai_api_key=" + $Env:OPENAI_API_KEY) -var ("semgrep_app_token=" + $Env:SEMGREP_APP_TOKEN)
 ```
 
-
 Review the plan output. You should see:
-- ✅ Enable Cloud Run API
-- ✅ Enable Container Registry API
 - ✅ Enable Cloud Build API
-- ✅ Docker image build and push
 - ✅ Cloud Run service deployment
 - ✅ Public access IAM policy
+
+(The registry and the other APIs already exist from Step 5a, so they won't be created again.)
 
 If everything looks good, apply the changes:
 
 On a Mac/Linux:
 
 ```bash
-# Deploy everything
 terraform apply \
   -var="openai_api_key=$OPENAI_API_KEY" \
   -var="semgrep_app_token=$SEMGREP_APP_TOKEN"
@@ -181,22 +262,10 @@ On a PC:
 terraform apply -var ("openai_api_key=" + $Env:OPENAI_API_KEY) -var ("semgrep_app_token=" + $Env:SEMGREP_APP_TOKEN)
 ```
 
+Type `yes` when prompted. This takes a few minutes as Cloud Run pulls your image, starts the service and configures public access.
 
-Type `yes` when prompted. This will take 5-10 minutes as it:
-1. Enables required Google Cloud APIs
-2. Builds your Docker image locally
-3. Pushes the image to Google Container Registry
-4. Deploys the Cloud Run service
-5. Configures public access
+**Important**: If you make code changes later, Terraform won't notice them by itself. It only sees the image *name*, not what's inside it. To deploy new code, build and push with a new tag and tell Terraform about it. See [Update the Application](#update-the-application) below.
 
-**Important**: If you make code changes and redeploy, Terraform may not detect the changes automatically. If your updates don't appear, force a rebuild:
-
-```bash
-# Force rebuild of Docker image when code changes
-terraform taint docker_image.app
-terraform taint docker_registry_image.app
-
-# Then redeploy using the commands from the prior step
 ---
 
 ## Step 6: Get Your Application URL
@@ -249,7 +318,7 @@ gcloud alpha run services logs tail cyber-analyzer \
 
 ## Step 8: Clean Up Resources (Important!)
 
-When you're done experimenting with GCP deployment, it's crucial to destroy all resources to avoid ongoing charges. Cloud Run has minimal idle costs, but Container Registry storage and any active traffic will incur charges.
+When you're done experimenting with GCP deployment, it's crucial to destroy all resources to avoid ongoing charges. Cloud Run has minimal idle costs, but Artifact Registry storage and any active traffic will incur charges.
 
 ### Destroy All GCP Resources
 
@@ -272,7 +341,7 @@ Terraform will show you what will be destroyed. Review the list and type `yes` w
 
 This will remove:
 - The Cloud Run service (cyber-analyzer)
-- The Docker image from Container Registry
+- The Artifact Registry repository, including the Docker images you pushed to it
 - All associated IAM policies and configurations
 
 ### Verify Cleanup in Console
@@ -282,16 +351,16 @@ After destruction completes, verify everything is cleaned up:
 1. **In Google Cloud Console** (https://console.cloud.google.com):
    - Navigate to **Cloud Run** in the menu
    - Your `cyber-analyzer` service should be gone
-   - Navigate to **Container Registry** → **Images**
-   - The `cyber-analyzer` image should be removed
+   - Navigate to **Artifact Registry** → **Repositories**
+   - The `cyber-analyzer` repository should be gone
 
 2. **Via CLI**:
 ```bash
 # Check Cloud Run services (should be empty or not show cyber-analyzer)
 gcloud run services list --region=us-central1
 
-# Check Container Registry images (should not show cyber-analyzer)
-gcloud container images list
+# Check Artifact Registry repositories (should not show cyber-analyzer)
+gcloud artifacts repositories list --location=us-central1
 ```
 
 3. **Double-check specific resources**:
@@ -302,14 +371,10 @@ gcloud run services describe cyber-analyzer --region=us-central1
 
 ### Optional: Clean Up Remaining Registry Storage
 
-If any container images remain in the registry:
+If the `cyber-analyzer` repository is still listed (for example, if `terraform destroy` was interrupted), delete it and its images:
 
 ```bash
-# List all images
-gcloud container images list
-
-# Delete specific image if it still exists
-gcloud container images delete gcr.io/$TF_VAR_project_id/cyber-analyzer --quiet --force-delete-tags
+gcloud artifacts repositories delete cyber-analyzer --location=us-central1 --quiet
 ```
 
 **💡 Pro Tip**: Always run `terraform destroy` at the end of each lab session. You can easily redeploy later with `terraform apply` when you need it again. Cloud Run charges are minimal when idle, but it's good practice to clean up learning resources.
@@ -320,7 +385,7 @@ gcloud container images delete gcr.io/$TF_VAR_project_id/cyber-analyzer --quiet 
 
 ### Cost Breakdown (mostly free tier):
 - **Cloud Run**: 2 million requests/month free, then ~$0.40 per million
-- **Container Registry**: 0.5GB free storage, then ~$0.05/GB/month
+- **Artifact Registry**: 0.5GB free storage, then ~$0.10/GB/month
 - **Outbound Traffic**: 1GB/month free to North America
 - **Total estimated cost**: < $1/month for learning
 
@@ -328,8 +393,8 @@ gcloud container images delete gcr.io/$TF_VAR_project_id/cyber-analyzer --quiet 
 ```
 Internet → Cloud Run Service → Your Docker Image
               ↓
-     Google Container Registry
-          (image storage)
+     Artifact Registry
+      (image storage)
 ```
 
 ### Resource Configuration:
@@ -357,15 +422,32 @@ terraform state list
 ```
 
 ### Update the Application
-After making code changes:
+After making code changes, build and push the image with a **new tag** (`v2`, then `v3` next time, and so on), then tell Terraform to use that tag. The new tag is what makes Terraform roll out a new Cloud Run revision. Run these from `terraform/gcp`.
+
+On a Mac/Linux:
 
 ```bash
-# Rebuild and redeploy with a new tag
+export IMAGE="${TF_VAR_region}-docker.pkg.dev/${TF_VAR_project_id}/cyber-analyzer/cyber-analyzer:v2"
+docker build --platform linux/amd64 -t $IMAGE ../..
+docker push $IMAGE
+
 terraform apply \
   -var="openai_api_key=$OPENAI_API_KEY" \
   -var="semgrep_app_token=$SEMGREP_APP_TOKEN" \
   -var="docker_image_tag=v2"
 ```
+
+On a PC:
+
+```powershell
+$env:IMAGE = "$($env:TF_VAR_region)-docker.pkg.dev/$($env:TF_VAR_project_id)/cyber-analyzer/cyber-analyzer:v2"
+docker build --platform linux/amd64 -t $env:IMAGE ../..
+docker push $env:IMAGE
+
+terraform apply -var ("openai_api_key=" + $Env:OPENAI_API_KEY) -var ("semgrep_app_token=" + $Env:SEMGREP_APP_TOKEN) -var "docker_image_tag=v2"
+```
+
+> **Remember your tag**: From now on, pass the same `docker_image_tag` to every `terraform apply`. If you leave it out, Terraform goes back to the default `latest` tag and redeploys your original image.
 
 ### View Service Details
 ```bash
@@ -391,14 +473,7 @@ terraform destroy \
 
 Type `yes` to confirm. This removes everything and stops all charges.
 
-**Also clean up Container Registry images:**
-```bash
-# List images
-gcloud container images list
-
-# Delete the image (optional, but saves storage costs)
-gcloud container images delete gcr.io/$TF_VAR_project_id/cyber-analyzer --quiet
-```
+This also deletes the Artifact Registry repository and the images in it.
 
 ---
 
@@ -406,8 +481,16 @@ gcloud container images delete gcr.io/$TF_VAR_project_id/cyber-analyzer --quiet
 
 ### "Failed to build Docker image"
 - Make sure Docker is running: `docker ps`
-- Ensure you're in the correct directory: `terraform/gcp`
+- Ensure you're in the `terraform/gcp` directory, so that `../..` points at the project root
 - Check Docker has enough disk space: `docker system df`
+
+### Cloud Run fails with "Image ... not found"
+- The image hasn't been pushed yet, or was pushed with a different tag. Complete Step 5b before Step 5c.
+- Check what's in the registry: `gcloud artifacts docker images list us-central1-docker.pkg.dev/$TF_VAR_project_id/cyber-analyzer`
+- Make sure the `docker_image_tag` you pass to Terraform matches the tag you pushed (`latest` if you didn't pass one)
+
+### Cloud Run fails with "exec format error" or the container won't start
+- The image was probably built for ARM64 (Apple Silicon default). Rebuild with `--platform linux/amd64`, push with a new tag, and redeploy.
 
 ### "Permission denied" or API errors
 ```bash
@@ -416,7 +499,7 @@ gcloud auth application-default login
 
 # Ensure APIs are enabled
 gcloud services enable run.googleapis.com
-gcloud services enable containerregistry.googleapis.com
+gcloud services enable artifactregistry.googleapis.com
 gcloud services enable cloudbuild.googleapis.com
 ```
 
@@ -436,13 +519,17 @@ gcloud services enable cloudbuild.googleapis.com
 - Verify the service is deployed: `gcloud run services list`
 
 ### Docker push failures
-```bash
-# Configure Docker to use gcloud credentials
-gcloud auth configure-docker
+"Unauthenticated", "denied" or "permission" errors on `docker push` usually mean Docker isn't set up to log in to Artifact Registry:
 
-# Retry the deployment
-terraform apply -var="openai_api_key=$OPENAI_API_KEY" -var="semgrep_app_token=$SEMGREP_APP_TOKEN"
+```bash
+# Configure Docker to use gcloud credentials for your region's registry
+gcloud auth configure-docker us-central1-docker.pkg.dev
+
+# Then retry the push (Mac/Linux shown; use $env:IMAGE on a PC)
+docker push $IMAGE
 ```
+
+If the error says the repository doesn't exist, run Step 5a first.
 
 ---
 
@@ -461,7 +548,7 @@ terraform apply -var="openai_api_key=$OPENAI_API_KEY" -var="semgrep_app_token=$S
 | Cold Start | ~30 seconds | ~5-10 seconds |
 | True Scale to Zero | Sort of (background processes) | Yes (completely stops) |
 | Pricing Model | Per vCPU/Memory allocated | Per request + compute time |
-| Container Registry | Separate service (ACR) | Integrated (GCR) |
+| Container Registry | Azure Container Registry (ACR) | Artifact Registry |
 | URL Format | Long subdomain | Shorter, cleaner |
 | Free Tier | Limited | Generous (2M requests) |
 
@@ -478,7 +565,7 @@ terraform apply -var="openai_api_key=$OPENAI_API_KEY" -var="semgrep_app_token=$S
 
 **What you've learned:**
 - Google Cloud Run for serverless containers
-- Google Container Registry for image storage
+- Building and pushing images to Google Artifact Registry
 - Cross-platform cloud deployment patterns
 - Terraform for multi-cloud infrastructure
 - Cost optimization strategies

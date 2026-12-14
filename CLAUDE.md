@@ -5,7 +5,7 @@
 - Ed is writing this code which thousands of students will clone; they will then follow the steps to deploy
 - Students may be on Windows PC, Mac or Linux; the instructions needs to work on all systems
 - This project is called Cybersecurity Analyzer - it runs an Agent
-- The project will be deployed locally with npm and uv run (working), also locally as a single Docker container (working), to Azure Container App (working), and to GCP Cloud Run (Terraform written; image build/push step needs reconciling with the guide — see Known Issues)
+- The project will be deployed locally with npm and uv run (working), also locally as a single Docker container (working), to Azure Container App (working), and to GCP Cloud Run (Terraform and guide written; not yet verified end-to-end)
 - The project root is ~/projects/cyber
 - There is a .env file in the project root; you may not be able to see it for security reasons, but it's there, with OPENAI_API_KEY and SEMGREP_APP_TOKEN
 
@@ -93,7 +93,7 @@ docker stop cyber-analyzer
 
 ## Known Issues & Workarounds
 
-1. **GCP Terraform no longer builds the image**: The Nov 2026 change removed the `docker_image` / `docker_registry_image` resources (and the Docker provider config) from `terraform/gcp/main.tf`. Cloud Run now expects the image to already exist at `${region}-docker.pkg.dev/${project_id}/${service_name}/${service_name}:${docker_image_tag}`. However, `week3/day2.part2.md` still tells students to just `terraform apply` and to `terraform taint docker_image.app` / `docker_registry_image.app` — those steps no longer match. Either restore the build resources or add an explicit build-and-push step (e.g. `docker build --platform linux/amd64` + `docker push`, or `gcloud builds submit`) to the guide. The `docker` provider is still listed in `required_providers` but unused.
+1. **GCP image is built outside Terraform**: `terraform/gcp/main.tf` does not build or push the Docker image (the `docker_image` / `docker_registry_image` resources were removed in Nov 2026). `week3/day2.part2.md` Step 5 therefore has three parts: (a) `terraform apply -target=...` to create the APIs and Artifact Registry repo, (b) `docker build --platform linux/amd64` + `docker push` to `${region}-docker.pkg.dev/${project_id}/cyber-analyzer/cyber-analyzer:${tag}`, (c) a full `terraform apply`. Code updates require pushing a new tag and passing `docker_image_tag`. The `docker` provider is still listed in `required_providers` but unused.
 2. **Leftover MCP pin**: `mcp==1.12.2` is still pinned in `backend/pyproject.toml` from the old semgrep-mcp workaround; check whether it can be relaxed.
 
 ## Testing & Quality
@@ -148,7 +148,7 @@ docker stop cyber-analyzer
 ### Current Status (Updated December 14, 2026)
 - ✅ **Multi-language support** - C# (.NET) added alongside Python, with a dark-mode IDE-style UI (Nov 26, 2026)
 - ✅ **Semgrep MCP** - Switched to Semgrep's built-in `semgrep mcp` server
-- 🟡 **GCP Cloud Run** - Terraform in `terraform/gcp/` (APIs, Artifact Registry, Cloud Run with 1 CPU / 2Gi, public invoker); image build/push needs to be reconciled with the student guide (see Known Issues)
+- 🟡 **GCP Cloud Run** - Terraform in `terraform/gcp/` (APIs, Artifact Registry, Cloud Run with 1 CPU / 2Gi, public invoker); guide uses a manual docker build/push step (see Known Issues); not yet verified end-to-end
 - ✅ **Lint / typecheck** - `npm run lint` and `tsc --noEmit` pass cleanly
 - ✅ **Azure deployment completed** - Application successfully deployed to Azure Container Apps
 - ✅ **Docker image optimized** - Multi-stage build with ARM64→AMD64 cross-compilation for cloud compatibility
