@@ -6,13 +6,13 @@ terraform {
       source  = "hashicorp/azurerm"
       version = "~> 3.0"
     }
-    docker = {
-      source  = "kreuzwerker/docker"
-      version = "~> 3.0"
-    }
     random = {
       source  = "hashicorp/random"
       version = "~> 3.6"
+    }
+    time = {
+      source  = "hashicorp/time"
+      version = "~> 0.12"
     }
   }
 }
@@ -57,7 +57,9 @@ resource "azurerm_container_registry" "acr" {
   resource_group_name = data.azurerm_resource_group.main.name
   location            = data.azurerm_resource_group.main.location
   sku                 = "Basic"
-  admin_enabled       = true
+  # No admin user: you push with your own Azure login (az acr login),
+  # and the Container App pulls with its managed identity
+  admin_enabled = false
 
   tags = {
     environment = terraform.workspace
@@ -112,31 +114,18 @@ resource "azurerm_key_vault_access_policy" "app" {
   secret_permissions = ["Get"]
 }
 
-# Configure Docker provider to use ACR
-provider "docker" {
-  registry_auth {
-    address  = azurerm_container_registry.acr.login_server
-    username = azurerm_container_registry.acr.admin_username
-    password = azurerm_container_registry.acr.admin_password
-  }
+# Let the app's identity pull images from the registry (no registry password needed)
+resource "azurerm_role_assignment" "app_acr_pull" {
+  scope                = azurerm_container_registry.acr.id
+  role_definition_name = "AcrPull"
+  principal_id         = azurerm_user_assigned_identity.app.principal_id
 }
 
-# Build and push Docker image
-resource "docker_image" "app" {
-  name = "${azurerm_container_registry.acr.login_server}/${var.project_name}:${var.docker_image_tag}"
-
-  build {
-    context    = "${path.module}/../.."
-    dockerfile = "Dockerfile"
-    platform   = "linux/amd64"
-    no_cache   = true
-  }
-}
-
-resource "docker_registry_image" "app" {
-  name = docker_image.app.name
-
-  depends_on = [docker_image.app]
+# New role assignments can take a minute to take effect across Azure.
+# Wait before creating the Container App so its first image pull doesn't fail.
+resource "time_sleep" "wait_for_acr_pull" {
+  depends_on      = [azurerm_role_assignment.app_acr_pull]
+  create_duration = "60s"
 }
 
 # Create Log Analytics Workspace for monitoring
@@ -175,8 +164,9 @@ resource "azurerm_container_app" "main" {
 
   template {
     container {
-      name   = "main"
-      image  = docker_registry_image.app.name
+      name = "main"
+      # Built and pushed by you before terraform apply (see the guide)
+      image  = "${azurerm_container_registry.acr.login_server}/${var.project_name}:${var.docker_image_tag}"
       cpu    = 1.0
       memory = "2.0Gi"
 
@@ -218,14 +208,8 @@ resource "azurerm_container_app" "main" {
   }
 
   registry {
-    server               = azurerm_container_registry.acr.login_server
-    username             = azurerm_container_registry.acr.admin_username
-    password_secret_name = "registry-password"
-  }
-
-  secret {
-    name  = "registry-password"
-    value = azurerm_container_registry.acr.admin_password
+    server   = azurerm_container_registry.acr.login_server
+    identity = azurerm_user_assigned_identity.app.id
   }
 
   identity {
@@ -246,7 +230,10 @@ resource "azurerm_container_app" "main" {
     identity            = azurerm_user_assigned_identity.app.id
   }
 
-  depends_on = [azurerm_key_vault_access_policy.app]
+  depends_on = [
+    azurerm_key_vault_access_policy.app,
+    time_sleep.wait_for_acr_pull
+  ]
 
   tags = {
     environment = terraform.workspace
@@ -258,6 +245,11 @@ resource "azurerm_container_app" "main" {
 output "app_url" {
   value       = "https://${azurerm_container_app.main.ingress[0].fqdn}"
   description = "URL of the deployed application"
+}
+
+output "acr_name" {
+  value       = azurerm_container_registry.acr.name
+  description = "Azure Container Registry name (for az acr login)"
 }
 
 output "acr_login_server" {

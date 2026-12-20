@@ -123,24 +123,29 @@ az provider show --namespace Microsoft.ManagedIdentity --query "registrationStat
 
 ## Step 4: Deploy to Azure
 
-Deployment happens in three parts:
+Deployment happens in four parts:
 
-1. **Create a Key Vault**: Azure's secure store for secrets like API keys
+1. **Create the Key Vault and the Container Registry**: Azure's secure store for secrets like API keys, and the place your Docker image will live
 2. **Store your API keys in the Key Vault**
-3. **Deploy everything else**: the registry, your Docker image and the Container App
+3. **Build and push your Docker image** to the registry
+4. **Deploy everything else**: the Container App and what it needs to run
+
+The order matters: the Container App can only start once the image is in the registry and the keys are in the vault.
 
 ### Why Not Just Pass the Keys to Terraform?
 
 If Terraform is given your API keys, it records them in plain text in its state file (`terraform.tfstate`). Anyone who sees that file can read your keys. Instead, Terraform creates an empty Key Vault and tells the Container App *where* to find each key. You put the keys into the vault yourself with the Azure CLI, so Terraform never sees them. The Container App gets its own identity (a *managed identity*) that is only allowed to read secrets from this vault.
 
+The same idea applies to the registry: there's no registry password at all. You push images using your own Azure login, and the Container App pulls them using its managed identity, which is only allowed to pull (the `AcrPull` role).
+
 All commands in this step are run from the `terraform/azure` directory.
 
-### Step 4a: Create the Key Vault
+### Step 4a: Create the Key Vault and Container Registry
 
-Use Terraform's `-target` option to create just the Key Vault, plus the access rule that lets you store secrets in it:
+Use Terraform's `-target` option to create just the Key Vault (plus the access rule that lets you store secrets in it) and the Container Registry:
 
 ```bash
-terraform apply -target="azurerm_key_vault_access_policy.deployer"
+terraform apply -target="azurerm_key_vault_access_policy.deployer" -target="azurerm_container_registry.acr"
 ```
 
 Type `yes` when prompted. Terraform will print a warning that "resource targeting is in effect": that's expected here, because we're deliberately creating only part of the infrastructure.
@@ -177,7 +182,57 @@ az keyvault secret list --vault-name $KEY_VAULT --query "[].name" -o tsv
 
 (On a PC, use `$env:KEY_VAULT` in place of `$KEY_VAULT`.) You should see `openai-api-key` and `semgrep-app-token`.
 
-### Step 4c: Deploy Everything Else
+### Step 4c: Build and Push the Docker Image
+
+Log Docker in to your registry using your Azure login, and set the full image name. It follows the pattern `REGISTRY.azurecr.io/IMAGE:TAG`:
+
+On a Mac/Linux:
+
+```bash
+export ACR_NAME=$(az acr list --resource-group cyber-analyzer-rg --query "[0].name" -o tsv)
+az acr login --name $ACR_NAME
+
+export IMAGE="$ACR_NAME.azurecr.io/cyber-analyzer:latest"
+echo $IMAGE
+```
+
+On a PC in PowerShell:
+
+```powershell
+$env:ACR_NAME = az acr list --resource-group cyber-analyzer-rg --query "[0].name" -o tsv
+az acr login --name $env:ACR_NAME
+
+$env:IMAGE = "$($env:ACR_NAME).azurecr.io/cyber-analyzer:latest"
+Write-Host $env:IMAGE
+```
+
+You should see `Login Succeeded`. Now build the image and push it. The `../..` points Docker at the project root, where the `Dockerfile` lives.
+
+On a Mac/Linux:
+
+```bash
+docker build --platform linux/amd64 -t $IMAGE ../..
+docker push $IMAGE
+```
+
+On a PC:
+
+```powershell
+docker build --platform linux/amd64 -t $env:IMAGE ../..
+docker push $env:IMAGE
+```
+
+> **Why `--platform linux/amd64`?** Azure Container Apps runs on AMD64 (Intel/AMD) machines. On an Apple Silicon Mac, Docker builds ARM64 images by default, which won't run on Azure. This flag makes the build work everywhere. It's a bit slower on Apple Silicon, but the image will run in the cloud.
+
+The build takes a few minutes the first time. When the push finishes, confirm the image is in the registry:
+
+```bash
+az acr repository show-tags --name $ACR_NAME --repository cyber-analyzer -o table
+```
+
+(On a PC, use `$env:ACR_NAME`.) You should see the `latest` tag.
+
+### Step 4d: Deploy Everything Else
 
 Preview the plan:
 
@@ -186,11 +241,9 @@ terraform plan
 ```
 
 Review the plan output. You should see:
-- ✅ Azure Container Registry (ACR)
-- ✅ Docker image build and push
 - ✅ Log Analytics Workspace
 - ✅ Container App Environment
-- ✅ Managed identity for the app, with read access to the Key Vault
+- ✅ Managed identity for the app, with read access to the Key Vault and pull access to the registry
 - ✅ Container App
 
 If everything looks good, apply the changes:
@@ -199,22 +252,12 @@ If everything looks good, apply the changes:
 terraform apply
 ```
 
-Type `yes` when prompted. This will take 5-10 minutes as it:
-1. Creates the Azure Container Registry
-2. Builds your Docker image locally
-3. Pushes the image to ACR
-4. Creates the Container App infrastructure and its identity
-5. Deploys your application, which reads its API keys from the Key Vault
+Type `yes` when prompted. This takes a few minutes as it:
+1. Creates the Container App infrastructure and the app's identity
+2. Gives the identity access to the Key Vault and the registry (then waits a minute for Azure to apply the access)
+3. Deploys your application, which pulls your image and reads its API keys from the Key Vault
 
-**Important**: If you make code changes and redeploy, Terraform may not detect the changes automatically. If your updates don't appear, force a rebuild:
-
-```bash
-# Force rebuild of Docker image when code changes
-terraform taint docker_image.app
-terraform taint docker_registry_image.app
-```
-
-Then redeploy using the terraform apply commands in the prior section.
+**Important**: If you make code changes later, Terraform won't notice them by itself. It only sees the image *name*, not what's inside it. To deploy new code, build and push with a new tag and tell Terraform about it. See [Update the Application](#update-the-application) below.
 
 ---
 
@@ -333,8 +376,8 @@ az resource list --resource-group cyber-analyzer-rg --output table
 
 3. **Double-check Container Registry**:
 ```bash
-# Ensure the registry is gone (should error)
-az acr show --name cyberanalyzeracr --resource-group cyber-analyzer-rg
+# Should print an empty list
+az acr list --resource-group cyber-analyzer-rg --output table
 ```
 
 ### Keep the Resource Group
@@ -392,12 +435,33 @@ terraform state list
 ```
 
 ### Update the Application
-After making code changes:
+After making code changes, build and push the image with a **new tag** (`v2`, then `v3` next time, and so on), then tell Terraform to use that tag. The new tag is what makes Terraform roll out a new revision. Run these from `terraform/azure`.
+
+On a Mac/Linux:
 
 ```bash
-# Rebuild and redeploy
+export ACR_NAME=$(az acr list --resource-group cyber-analyzer-rg --query "[0].name" -o tsv)
+az acr login --name $ACR_NAME
+export IMAGE="$ACR_NAME.azurecr.io/cyber-analyzer:v2"
+docker build --platform linux/amd64 -t $IMAGE ../..
+docker push $IMAGE
+
 terraform apply -var="docker_image_tag=v2"
 ```
+
+On a PC:
+
+```powershell
+$env:ACR_NAME = az acr list --resource-group cyber-analyzer-rg --query "[0].name" -o tsv
+az acr login --name $env:ACR_NAME
+$env:IMAGE = "$($env:ACR_NAME).azurecr.io/cyber-analyzer:v2"
+docker build --platform linux/amd64 -t $env:IMAGE ../..
+docker push $env:IMAGE
+
+terraform apply -var "docker_image_tag=v2"
+```
+
+> **Remember your tag**: From now on, pass the same `docker_image_tag` to every `terraform apply`. If you leave it out, Terraform goes back to the default `latest` tag and redeploys your original image.
 
 ### Change an API Key
 To replace a key (for example, if you rotate your OpenAI key), store the new value in the Key Vault with the same command as Step 4b; it becomes the new version of the secret. The Container App picks up new secret versions automatically, which can take up to 30 minutes. To use it straight away, restart the app's current revision:
@@ -425,8 +489,19 @@ Type `yes` to confirm. This removes everything and stops all charges.
 
 ### "Failed to build Docker image"
 - Make sure Docker is running: `docker ps`
-- Ensure you're in the project root directory
-- Check Dockerfile exists and is valid
+- Ensure you're in the `terraform/azure` directory, so that `../..` points at the project root
+- Check Docker has enough disk space: `docker system df`
+
+### "unauthorized" or "authentication required" on `docker push`
+- Docker's registry login expires after about 3 hours. Run `az acr login --name $ACR_NAME` again (on a PC, `$env:ACR_NAME`)
+- If it still fails, run `az login` again, then `az acr login`
+
+### Container App fails with "image not found" or "unauthorized" pulling the image
+- The image must be pushed before Step 4d, and the tag must match: check with `az acr repository show-tags --name $ACR_NAME --repository cyber-analyzer -o table`
+- Azure can take a few minutes to apply new access. Wait two minutes and run `terraform apply` again
+
+### "AuthorizationFailed" creating the role assignment
+- Giving the app's identity pull access needs permission to assign roles in your subscription. With Azure for Students you're the subscription Owner, so this should work; if you're using an organization's subscription, ask its administrator for the Owner or User Access Administrator role on the `cyber-analyzer-rg` resource group
 
 ### "MissingSubscriptionRegistration" error
 This means Azure resource providers aren't registered:
@@ -448,7 +523,7 @@ Re-run `terraform apply` once all of them show "Registered".
 - Re-run Step 4a, then try Step 4b again
 
 ### Container App fails to start, or errors mention Key Vault secrets
-- The keys must be in the Key Vault *before* Step 4c. Check: `az keyvault secret list --vault-name $KEY_VAULT --query "[].name" -o tsv`
+- The keys must be in the Key Vault *before* Step 4d. Check: `az keyvault secret list --vault-name $KEY_VAULT --query "[].name" -o tsv`
 - If a secret is missing, store it (Step 4b) and run `terraform apply` again
 
 ### "Vault name already exists" or "soft-deleted vault" errors
@@ -461,6 +536,7 @@ az keyvault purge --name <vault-name-from-the-list>
 ### "Login server could not be found"
 - Run `az login` again
 - Verify resource group exists: `az group show --name cyber-analyzer-rg`
+- Make sure Step 4a finished: `az acr list --resource-group cyber-analyzer-rg -o table` should show one registry
 
 ### "Environment variables not set"
 - Re-run the environment variable commands from Step 1

@@ -74,7 +74,8 @@ Cybersecurity Analyzer - A web application for analyzing source code in 17 langu
   - Guide (`week3/day2.part2.md` Step 5a): targeted apply now includes the two secrets, then `gcloud secrets versions add` (bash: `printf '%s' | ... --data-file=-`; PowerShell: `Set-Content -NoNewline` to a temp file, because PowerShell pipes add a newline and may not pipe into the `gcloud.ps1` wrapper)
 - **Backend safety net**: `server.clean_secret_env_vars()` strips whitespace from `OPENAI_API_KEY` and `SEMGREP_APP_TOKEN` at startup, so a trailing newline in a stored secret can't break authentication
 - **Validated**: both configs pass `terraform validate` with google 5.45.2 and azurerm 3.117.1; not yet applied against real cloud accounts
-- **Remaining**: the Azure Container Registry still uses its admin user, so the ACR admin password is in Terraform state and stored as a Container App secret. Switching image pulls to the managed identity with `AcrPull` would remove it
+- **Container registry (Azure)**: ACR `admin_enabled = false`, so there is no registry password anywhere. Students push with their own Azure login (`az acr login`); the Container App pulls with its user-assigned identity, which has the `AcrPull` role on the registry (`registry { identity = ... }`). A `time_sleep` of 60s after the role assignment avoids the first pull failing while the role propagates. Creating the role assignment needs Owner / User Access Administrator (students are Owner of Azure for Students subscriptions)
+- **Result**: no secret values of any kind are in either cloud's Terraform state
 
 ## Development Setup
 
@@ -122,7 +123,7 @@ docker stop cyber-analyzer
 
 ## Known Issues & Workarounds
 
-1. **GCP image is built outside Terraform**: `terraform/gcp/main.tf` does not build or push the Docker image (the `docker_image` / `docker_registry_image` resources were removed in Nov 2026). `week3/day2.part2.md` Step 5 therefore has three parts: (a) `terraform apply -target=...` to create the APIs and Artifact Registry repo, (b) `docker build --platform linux/amd64` + `docker push` to `${region}-docker.pkg.dev/${project_id}/cyber-analyzer/cyber-analyzer:${tag}`, (c) a full `terraform apply`. Code updates require pushing a new tag and passing `docker_image_tag`. The `docker` provider is still listed in `required_providers` but unused.
+1. **Images are built outside Terraform on both clouds**: neither Terraform config builds or pushes the Docker image, and neither uses the `kreuzwerker/docker` provider any more. Both guides follow the same shape: a targeted `terraform apply` creates the registry and secret store, students store the API keys with the CLI, then `docker build --platform linux/amd64 -t <image> ../..` + `docker push` (Azure: `az acr login` first, image `<acr>.azurecr.io/cyber-analyzer:<tag>`; GCP: `<region>-docker.pkg.dev/<project>/cyber-analyzer/cyber-analyzer:<tag>`), then a full `terraform apply`. Code updates require pushing a new tag and passing `docker_image_tag`; there is no `terraform taint` step any more.
 2. **Leftover MCP pin**: `mcp==1.12.2` is still pinned in `backend/pyproject.toml` from the old semgrep-mcp workaround; check whether it can be relaxed.
 
 ## Testing & Quality
@@ -200,11 +201,10 @@ docker stop cyber-analyzer
 **Key lesson**: Semgrep rule registry loading is memory-intensive and requires at least 2GB RAM in cloud environments
 
 ### Key Deployment Lessons Learned
-1. **Terraform Docker Provider Limitations**: 
-   - Doesn't automatically detect source code changes
-   - Must use `terraform taint` to force rebuilds when code changes (still true for Azure, whose Terraform builds the image)
-   - Using unique image tags can help avoid caching issues
-   - GCP no longer uses the Docker provider: the image is built and pushed manually and new code ships under a new `docker_image_tag`
+1. **Terraform Docker Provider Limitations** (why it was dropped, Dec 2026):
+   - Doesn't automatically detect source code changes, so students had to `terraform taint` to force rebuilds
+   - Pushing to ACR needed the registry admin password, which then sat in Terraform state
+   - Now both clouds build and push with plain `docker` commands and ship new code under a new `docker_image_tag`
 
 2. **Frontend API URL Configuration**:
    - Next.js static export needs relative URLs for same-domain deployment
@@ -218,5 +218,5 @@ docker stop cyber-analyzer
 
 4. **Cross-Platform Docker Builds**:
    - M1 Mac builds ARM64 by default, Azure needs AMD64
-   - Solution: `platform = "linux/amd64"` in Terraform Docker build
+   - Solution: `docker build --platform linux/amd64` (in both cloud guides)
    - Slight performance penalty on M1 Macs but ensures compatibility
