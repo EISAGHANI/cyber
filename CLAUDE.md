@@ -10,7 +10,7 @@
 - There is a .env file in the project root; you may not be able to see it for security reasons, but it's there, with OPENAI_API_KEY and SEMGREP_APP_TOKEN
 
 ## Project Overview
-Cybersecurity Analyzer - A web application for analyzing Python and C# (.NET) code for security vulnerabilities using AI-powered analysis with OpenAI and Semgrep.
+Cybersecurity Analyzer - A web application for analyzing source code in 17 languages (Python, C# (.NET), JavaScript, TypeScript, Java, Go, C/C++, PHP, Ruby, Rust, Kotlin, Swift, SQL, Terraform, YAML, JSON) for security vulnerabilities using AI-powered analysis with OpenAI and Semgrep.
 
 **Educational Purpose**: This project serves as a teaching tool for students learning cloud deployment on Azure and Google Cloud Platform. Students will gain hands-on experience deploying containerized applications using modern serverless platforms.
 
@@ -25,18 +25,19 @@ Cybersecurity Analyzer - A web application for analyzing Python and C# (.NET) co
   - Uses OpenAI Agents SDK with Semgrep's built-in MCP server (`semgrep mcp`, stdio), filtered to the `semgrep_scan` tool only (`backend/mcp_servers.py`)
   - Submitted code is written to a temp file (with the right extension) and that path is passed to `semgrep_scan`; the file is deleted afterwards
 - **Multi-language support** (`backend/context.py`)
-  - Supported languages: Python and C# (.NET); the `LANGUAGES` map is designed to be extended
-  - `POST /api/analyze` accepts `code`, optional `language` (`python`, `csharp`, `auto`) and optional `filename`
-  - Language is resolved from the explicit value, then the filename extension (`.cs`, `.csx`, `.cshtml`, `.razor`, `.csproj`, `.config`, `.py`), then by sniffing the code; default is Python
-  - C# gets extra .NET-specific guidance in the agent instructions (`DOTNET_SECURITY_GUIDANCE`)
+  - 17 languages in `SUPPORTED_LANGUAGES` (backend) mirrored by `SUPPORTED_LANGUAGES` in `frontend/src/types/security.ts`; keep the two lists in sync when adding a language
+  - `POST /api/analyze` accepts `code`, optional `language` (a key such as `python`, `csharp`, `typescript`, a common alias such as `ts`, `c#`, `golang` via `LANGUAGE_ALIASES`, or `auto`) and optional `filename`
+  - Language is resolved from the explicit value, then the filename extension (`EXTENSION_TO_LANGUAGE`), then by guessing from the code (`detect_language_from_code`); Python is the final default. Unrecognised language values fall through to the filename/guess rather than defaulting to Python
+  - The resolved language picks the temp-file extension Semgrep sees (so Semgrep applies the right rules) and the language named in the agent prompt. A matching original extension is kept (e.g. `.tsx`, `.cshtml`, `.config`)
+  - C# gets extra .NET-specific guidance in the agent instructions (`DOTNET_SECURITY_GUIDANCE`); other languages use the generic prompt
 - **UI**: Dark-mode, IDE-style interface with language selection, code editor, file upload and results panel
 - **Sample vulnerable files** in the repo root for testing: `airline.py` (Python) and `AirlineController.cs` (C#)
 
 ## Key Technical Decisions
 
 ### Docker Deployment (July 31, 2025)
-- Simplified from multi-stage supervisor approach to single-stage deployment
-- Frontend is built as static export (`next export`) and served directly by FastAPI
+- Two-stage `Dockerfile`: a `node:20-alpine` stage builds the frontend, then a `python:3.12-slim` stage runs the backend (replaced an earlier supervisor-based approach)
+- Frontend is built as static export (`output: 'export'`, written to `out/`, copied to `static/`) and served directly by FastAPI
 - Single container exposes port 8000 for both API and static files
 - Optimized for Google Cloud Run and Azure Container Instances
 
@@ -98,14 +99,15 @@ docker stop cyber-analyzer
 
 ## Testing & Quality
 - Run `npm run lint` in frontend for linting
-- Run `npm run typecheck` in frontend for type checking
+- Run `npx tsc --noEmit` in frontend for type checking (there is no `typecheck` npm script)
+- Run `uv run --with pytest pytest` in backend for the unit tests (`backend/tests/`; currently language detection only). pytest is not a project dependency, so the Docker image is unaffected
 - Backend uses `uv` for dependency management
 
 ## Future Considerations
 - Revisit the `mcp==1.12.2` pin now that the built-in `semgrep mcp` server is used
-- Add more languages via the `LANGUAGES` / `EXTENSION_TO_LANGUAGE` maps in `backend/context.py`
+- Add more languages via `SUPPORTED_LANGUAGES` / `EXTENSION_TO_LANGUAGE` / `detect_language_from_code` in `backend/context.py` and the matching list in `frontend/src/types/security.ts`
 - Consider moving the sample vulnerable files (`airline.py`, `AirlineController.cs`) into a `samples/` folder
-- Consider adding automated tests
+- Expand automated tests beyond language detection (API endpoints, report sorting) and consider CI
 - May need to adjust Docker health check timeout for cloud deployments
 
 ## Cloud Deployment Project (Started July 31, 2025)
@@ -146,7 +148,7 @@ docker stop cyber-analyzer
 - Container fundamentals
 
 ### Current Status (Updated December 14, 2026)
-- ✅ **Multi-language support** - C# (.NET) added alongside Python, with a dark-mode IDE-style UI (Nov 26, 2026)
+- ✅ **Multi-language support** - 17 languages with first-class C# (.NET) guidance and a dark-mode IDE-style UI (Nov 26, 2026); code-based auto-detection extended to all of them (Dec 2026)
 - ✅ **Semgrep MCP** - Switched to Semgrep's built-in `semgrep mcp` server
 - 🟡 **GCP Cloud Run** - Terraform in `terraform/gcp/` (APIs, Artifact Registry, Cloud Run with 1 CPU / 2Gi, public invoker); guide uses a manual docker build/push step (see Known Issues); not yet verified end-to-end
 - ✅ **Lint / typecheck** - `npm run lint` and `tsc --noEmit` pass cleanly
@@ -163,15 +165,16 @@ docker stop cyber-analyzer
 - **Root cause**: Insufficient memory allocation (1.0Gi) 
 - **Solution**: Increased container memory from 1.0Gi to 2.0Gi and CPU from 0.5 to 1.0
 - **Verified**: Works on both Azure Container Apps and Azure Container Instances with 2GB RAM
-- **Status**: ACI test resources destroyed, but terraform config kept in `azure-aci/` for future reference
+- **Status**: ACI test resources destroyed; the `azure-aci/` Terraform config referred to earlier is not in this repository
 
 **Key lesson**: Semgrep rule registry loading is memory-intensive and requires at least 2GB RAM in cloud environments
 
 ### Key Deployment Lessons Learned
 1. **Terraform Docker Provider Limitations**: 
    - Doesn't automatically detect source code changes
-   - Must use `terraform taint` to force rebuilds when code changes
+   - Must use `terraform taint` to force rebuilds when code changes (still true for Azure, whose Terraform builds the image)
    - Using unique image tags can help avoid caching issues
+   - GCP no longer uses the Docker provider: the image is built and pushed manually and new code ships under a new `docker_image_tag`
 
 2. **Frontend API URL Configuration**:
    - Next.js static export needs relative URLs for same-domain deployment

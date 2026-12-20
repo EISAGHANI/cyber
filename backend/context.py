@@ -1,4 +1,6 @@
+import json
 import os
+import re
 from typing import Optional, Tuple
 
 """
@@ -75,9 +77,55 @@ When conducting your own security review beyond Semgrep, pay special attention t
 """
 
 
+# Common names people use for a language -> our language key
+LANGUAGE_ALIASES: dict[str, str] = {
+    "py": "python",
+    "python3": "python",
+    "cs": "csharp",
+    "c#": "csharp",
+    "dotnet": "csharp",
+    ".net": "csharp",
+    "ts": "typescript",
+    "js": "javascript",
+    "node": "javascript",
+    "nodejs": "javascript",
+    "golang": "go",
+    "c++": "cpp",
+    "rb": "ruby",
+    "rs": "rust",
+    "kt": "kotlin",
+    "hcl": "terraform",
+    "tf": "terraform",
+    "yml": "yaml",
+}
+
+
+def _has(pattern: str, code: str, flags: int = re.MULTILINE) -> bool:
+    return re.search(pattern, code, flags) is not None
+
+
+def _looks_like_json(code: str) -> bool:
+    stripped = code.strip()
+    if not stripped or stripped[0] not in "{[":
+        return False
+    try:
+        json.loads(stripped)
+        return True
+    except ValueError:
+        return False
+
+
 def detect_language_from_code(code: str) -> str:
-    """Best-effort heuristic fallback when language and filename are not specified."""
+    """Best-effort heuristic fallback when language and filename are not specified.
+
+    Checks run from most to least distinctive. Python is the default when nothing matches.
+    """
     sample = code.lstrip()
+
+    if _looks_like_json(code):
+        return "json"
+    if sample.startswith("<?php"):
+        return "php"
     if (
         "using System" in code
         or "using Microsoft.AspNetCore" in code
@@ -87,21 +135,91 @@ def detect_language_from_code(code: str) -> str:
         or "[HttpPost" in code
     ):
         return "csharp"
-    if "package main" in code and "func " in code:
+    if _has(r'^\s*(resource|data|provider|variable|module|output)\s+"[^"]+"', code) or _has(
+        r"^\s*terraform\s*\{", code
+    ):
+        return "terraform"
+    if _has(r"^\s*package\s+\w+\s*$", code) and "func " in code:
         return "go"
-    if "public static void main(String" in code or "import java." in code:
+    if "public static void main(String" in code or _has(r"^\s*import\s+java\.", code):
         return "java"
-    if sample.startswith("<?php"):
-        return "php"
-    if "fn main()" in code and "let mut " in code:
+    if _has(r"^\s*#\s*include\s*[<\"]", code):
+        if (
+            "std::" in code
+            or _has(r"#\s*include\s*<(iostream|string|vector|map|memory)>", code)
+            or _has(r"^\s*(class|namespace|template)\b", code)
+        ):
+            return "cpp"
+        return "c"
+    if _has(r"^\s*use\s+std::", code) or (
+        _has(r"\bfn\s+\w+\s*\(", code) and ("let mut " in code or "fn main()" in code)
+    ):
         return "rust"
+    if _has(r"^\s*import\s+(Foundation|UIKit|SwiftUI)\b", code):
+        return "swift"
+    if _has(r"^\s*fun\s+\w+\s*\(", code) or _has(r"^\s*import\s+kotlin(x)?\.", code):
+        return "kotlin"
+
+    # Python before Ruby/JS: "def name(...):" with a trailing colon, or Python-style imports
+    if (
+        _has(r"^\s*(async\s+)?def\s+\w+\s*\(.*\)\s*(->\s*[^:]+)?:\s*$", code)
+        or _has(r"^\s*from\s+[\w.]+\s+import\s+", code)
+        or _has(r"^\s*import\s+[\w.]+(\s+as\s+\w+)?(\s*,\s*[\w.]+)*\s*$", code)
+        or "__name__" in code
+        or _has(r"^\s*class\s+\w+\s*(\([^)]*\))?\s*:\s*$", code)
+    ):
+        return "python"
+
+    if _has(r"^\s*def\s+\w+", code) and _has(r"^\s*end\s*$", code):
+        return "ruby"
+    if _has(r"^\s*require\s+['\"]", code) or _has(r"\bputs\s", code):
+        return "ruby"
+
+    js_signals = (
+        "console.log" in code
+        or "require(" in code
+        or "module.exports" in code
+        or "document." in code
+        or "=>" in code
+        or _has(r"^\s*(export\s+)?(default\s+)?(async\s+)?function\b", code)
+        or _has(r"^\s*(const|let|var)\s+\w+", code)
+        or _has(r"^\s*import\s+.+\s+from\s+['\"]", code)
+        or _has(r"^\s*export\s+", code)
+    )
+    ts_signals = (
+        _has(r"^\s*(export\s+)?(interface|type|enum)\s+\w+", code)
+        or _has(r":\s*(string|number|boolean|any|void|unknown|never)\b", code)
+        or _has(r"^\s*import\s+type\s", code)
+        or _has(r"\b(private|public|protected|readonly)\s+\w+\??\s*:", code)
+    )
+    if js_signals or ts_signals:
+        return "typescript" if ts_signals else "javascript"
+
+    first_line = sample.splitlines()[0] if sample else ""
+    if _has(
+        r"^(SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM|CREATE\s+(TABLE|VIEW|INDEX|PROCEDURE)|ALTER\s+TABLE|DROP\s+TABLE|WITH)\b",
+        first_line,
+        re.IGNORECASE,
+    ):
+        return "sql"
+
+    yaml_lines = re.findall(r"^\s*(-\s+)?[\w.-]+:(\s+\S.*)?$", code, re.MULTILINE)
+    if sample.startswith("---") or (
+        len(yaml_lines) >= 2 and not _has(r"[;{}()]\s*$", code)
+    ):
+        return "yaml"
+
     return "python"
 
 
 def resolve_language_and_suffix(
     language: Optional[str], filename: Optional[str], code: str
 ) -> Tuple[str, str, str]:
-    """Resolve (language_key, display_label, temp_file_suffix) for Semgrep and prompts."""
+    """Resolve (language_key, display_label, temp_file_suffix) for Semgrep and prompts.
+
+    Order: explicit language (or a known alias), then the filename extension,
+    then a guess from the code itself. Python is the final default.
+    """
     ext = ""
     if filename:
         _, raw_ext = os.path.splitext(os.path.basename(filename.strip()))
@@ -110,14 +228,14 @@ def resolve_language_and_suffix(
             ext = raw_ext
 
     lang_key = (language or "").strip().lower()
-    if lang_key in ("", "auto"):
-        if ext and ext in EXTENSION_TO_LANGUAGE:
+    lang_key = LANGUAGE_ALIASES.get(lang_key, lang_key)
+
+    if lang_key not in SUPPORTED_LANGUAGES:
+        # "", "auto" or an unrecognised value: use the filename, then the code itself
+        if ext:
             lang_key = EXTENSION_TO_LANGUAGE[ext]
         else:
             lang_key = detect_language_from_code(code)
-
-    if lang_key not in SUPPORTED_LANGUAGES:
-        lang_key = EXTENSION_TO_LANGUAGE.get(ext, "python")
 
     label, default_suffix = SUPPORTED_LANGUAGES[lang_key]
     # Preserve exact safe extension (e.g., .tsx, .jsx, .cshtml) when it matches the language
