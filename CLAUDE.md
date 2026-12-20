@@ -60,6 +60,22 @@ Cybersecurity Analyzer - A web application for analyzing source code in 17 langu
 - Counters are per container and reset on restart or scale-to-zero; fine with max 1 instance, but the real backstop is a spending limit on the OpenAI account, which the guides tell students to set (`week3/day1.part0.md`)
 - The limits are not yet exposed as Terraform variables; to change them in the cloud, add `env` blocks in `terraform/azure/main.tf` / `terraform/gcp/main.tf`
 
+### Secrets Handling (December 2026)
+- **Goal**: API keys never appear in Terraform variables, Terraform state, or the cloud console's app settings
+- **Pattern (both clouds)**: Terraform creates the empty secret store and the access rules; students store the key values with a CLI command; the app reads them through its own least-privilege identity. There are no `openai_api_key` / `semgrep_app_token` Terraform variables any more, so plan/apply/destroy take no key arguments
+- **Azure** (`terraform/azure/main.tf`):
+  - `azurerm_key_vault` (name `kv-<project>-<suffix>`, soft delete 7 days, purged on destroy via provider `features.key_vault`)
+  - Access policies (not RBAC) so access works immediately with no role-assignment propagation delay: `deployer` (the `az login` user: set/get/list/delete/purge/recover) and `app` (user-assigned identity: get only)
+  - Container App uses a user-assigned identity (system-assigned can't be granted access before the app exists) and `secret { key_vault_secret_id, identity }` with versionless secret IDs built from `vault_uri`, so no value is read into state
+  - Guide (`week3/day1.part2.md` Step 4): 4a `terraform apply -target=azurerm_key_vault_access_policy.deployer`, 4b `az keyvault secret set` for `openai-api-key` and `semgrep-app-token`, 4c full `terraform apply`. Also registers `Microsoft.KeyVault` and `Microsoft.ManagedIdentity` providers
+- **GCP** (`terraform/gcp/main.tf`):
+  - Enables `secretmanager` and `iam` APIs; creates `google_secret_manager_secret` `openai-api-key` and `semgrep-app-token` with no versions
+  - Dedicated service account `<service>-run` with `roles/secretmanager.secretAccessor` on just those two secrets; Cloud Run uses it and reads env vars via `value_from.secret_key_ref` (`latest`)
+  - Guide (`week3/day2.part2.md` Step 5a): targeted apply now includes the two secrets, then `gcloud secrets versions add` (bash: `printf '%s' | ... --data-file=-`; PowerShell: `Set-Content -NoNewline` to a temp file, because PowerShell pipes add a newline and may not pipe into the `gcloud.ps1` wrapper)
+- **Backend safety net**: `server.clean_secret_env_vars()` strips whitespace from `OPENAI_API_KEY` and `SEMGREP_APP_TOKEN` at startup, so a trailing newline in a stored secret can't break authentication
+- **Validated**: both configs pass `terraform validate` with google 5.45.2 and azurerm 3.117.1; not yet applied against real cloud accounts
+- **Remaining**: the Azure Container Registry still uses its admin user, so the ACR admin password is in Terraform state and stored as a Container App secret. Switching image pulls to the managed identity with `AcrPull` would remove it
+
 ## Development Setup
 
 ### Environment Variables
@@ -112,7 +128,7 @@ docker stop cyber-analyzer
 ## Testing & Quality
 - Run `npm run lint` in frontend for linting
 - Run `npx tsc --noEmit` in frontend for type checking (there is no `typecheck` npm script)
-- Run `uv run --with pytest pytest` in backend for the unit tests (`backend/tests/`: language detection and usage limits, with the agent mocked out). pytest is not a project dependency, so the Docker image is unaffected
+- Run `uv run --with pytest pytest` in backend for the unit tests (`backend/tests/`: language detection, usage limits and secret cleanup, with the agent mocked out). pytest is not a project dependency, so the Docker image is unaffected
 - Backend uses `uv` for dependency management
 
 ## Future Considerations
@@ -134,13 +150,13 @@ docker stop cyber-analyzer
 1. **Phase 1 - Azure Deployment**
    - Azure Container Apps (serverless container platform)
    - Azure Container Registry for image storage
-   - Azure Key Vault for secrets management
+   - Azure Key Vault for secrets management (implemented Dec 2026, see Secrets Handling)
    - Student accounts via Azure for Students ($100 credit)
 
 2. **Phase 2 - GCP Deployment**
    - Google Cloud Run (equivalent to Azure Container Apps)
    - Artifact Registry for container images
-   - Secret Manager for environment variables
+   - Secret Manager for API keys (implemented Dec 2026, see Secrets Handling)
    - Student accounts via GCP Free Tier + $300 credit
 
 3. **Infrastructure as Code**
@@ -164,6 +180,8 @@ docker stop cyber-analyzer
 - ✅ **Semgrep MCP** - Switched to Semgrep's built-in `semgrep mcp` server
 - 🟡 **GCP Cloud Run** - Terraform in `terraform/gcp/` (APIs, Artifact Registry, Cloud Run with 1 CPU / 2Gi, public invoker); guide uses a manual docker build/push step (see Known Issues); not yet verified end-to-end
 - ✅ **Lint / typecheck** - `npm run lint` and `tsc --noEmit` pass cleanly
+- ✅ **Cost protection** - Code size, per-visitor, daily and concurrency limits on `/api/analyze` (Dec 2026)
+- 🟡 **Secrets** - API keys moved to Key Vault / Secret Manager, stored by CLI and never in Terraform state; validated but not yet deployed end-to-end
 - ✅ **Azure deployment completed** - Application successfully deployed to Azure Container Apps
 - ✅ **Docker image optimized** - Multi-stage build with ARM64→AMD64 cross-compilation for cloud compatibility
 - ✅ **Terraform deployment pipeline** - Working infrastructure-as-code setup with Azure workspace

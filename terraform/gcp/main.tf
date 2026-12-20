@@ -35,6 +35,59 @@ resource "google_project_service" "cloudbuild" {
   disable_on_destroy = false
 }
 
+resource "google_project_service" "secretmanager" {
+  service            = "secretmanager.googleapis.com"
+  disable_on_destroy = false
+}
+
+resource "google_project_service" "iam" {
+  service            = "iam.googleapis.com"
+  disable_on_destroy = false
+}
+
+# Secrets for the API keys.
+# Terraform creates only the empty secrets. You add the actual key values with gcloud
+# (see the guide), so the keys never appear in Terraform's state file.
+resource "google_secret_manager_secret" "openai_api_key" {
+  secret_id = "openai-api-key"
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.secretmanager]
+}
+
+resource "google_secret_manager_secret" "semgrep_app_token" {
+  secret_id = "semgrep-app-token"
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.secretmanager]
+}
+
+# A dedicated identity for the Cloud Run service, allowed to read only these two secrets
+resource "google_service_account" "app" {
+  account_id   = "${var.service_name}-run"
+  display_name = "Cloud Run identity for ${var.service_name}"
+
+  depends_on = [google_project_service.iam]
+}
+
+resource "google_secret_manager_secret_iam_member" "openai_api_key_access" {
+  secret_id = google_secret_manager_secret.openai_api_key.id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.app.email}"
+}
+
+resource "google_secret_manager_secret_iam_member" "semgrep_app_token_access" {
+  secret_id = google_secret_manager_secret.semgrep_app_token.id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.app.email}"
+}
+
 # Create Artifact Registry repository
 resource "google_artifact_registry_repository" "app" {
   location      = var.region
@@ -50,6 +103,8 @@ resource "google_cloud_run_service" "app" {
 
   template {
     spec {
+      service_account_name = google_service_account.app.email
+
       containers {
         image = "${var.region}-docker.pkg.dev/${var.project_id}/${var.service_name}/${var.service_name}:${var.docker_image_tag}"
 
@@ -60,14 +115,25 @@ resource "google_cloud_run_service" "app" {
           }
         }
 
+        # API keys are read from Secret Manager when the container starts
         env {
-          name  = "OPENAI_API_KEY"
-          value = var.openai_api_key
+          name = "OPENAI_API_KEY"
+          value_from {
+            secret_key_ref {
+              name = google_secret_manager_secret.openai_api_key.secret_id
+              key  = "latest"
+            }
+          }
         }
 
         env {
-          name  = "SEMGREP_APP_TOKEN"
-          value = var.semgrep_app_token
+          name = "SEMGREP_APP_TOKEN"
+          value_from {
+            secret_key_ref {
+              name = google_secret_manager_secret.semgrep_app_token.secret_id
+              key  = "latest"
+            }
+          }
         }
 
         env {
@@ -102,7 +168,9 @@ resource "google_cloud_run_service" "app" {
 
   depends_on = [
     google_project_service.cloudrun,
-    google_artifact_registry_repository.app
+    google_artifact_registry_repository.app,
+    google_secret_manager_secret_iam_member.openai_api_key_access,
+    google_secret_manager_secret_iam_member.semgrep_app_token_access
   ]
 }
 

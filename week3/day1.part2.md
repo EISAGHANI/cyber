@@ -1,6 +1,6 @@
 # Day 1 Part 2: Azure Deployment
 
-This guide will deploy the Cybersecurity Analyzer to Azure Container Apps using Terraform. The deployment will automatically build your Docker image, push it to Azure Container Registry, and deploy it as a serverless container application.
+This guide will deploy the Cybersecurity Analyzer to Azure Container Apps using Terraform. The deployment will store your API keys in Azure Key Vault, build your Docker image, push it to Azure Container Registry, and deploy it as a serverless container application.
 
 ## Prerequisites
 
@@ -26,7 +26,7 @@ terraform version
 
 ## Step 1: Set Environment Variables
 
-Terraform will read your API keys from environment variables. We'll load them from your `.env` file:
+Load your API keys from your `.env` file into your terminal session. In Step 4 you'll store them in Azure Key Vault, a secure secret store, so they're never written into your Terraform files or state:
 
 ### Mac/Linux:
 ```bash
@@ -95,7 +95,7 @@ Make sure the subscription shown matches what you set up in the Azure setup guid
 
 ### Understanding Resource Providers
 
-In Azure, resource providers are services that supply Azure resources. Think of them as Azure's way of organizing and enabling different cloud services. This is somewhat similar to enabling AWS services or APIs, but with a key difference: in AWS, most services are automatically available once you have the right IAM permissions. In Azure, you need to explicitly register resource providers before you can create resources of that type in your subscription. It's a one-time setup that tells Azure "I want to be able to use Container Apps and Log Analytics in this subscription." This registration is free and just enables the capability - you only pay when you actually create resources.
+In Azure, resource providers are services that supply Azure resources. Think of them as Azure's way of organizing and enabling different cloud services. This is somewhat similar to enabling AWS services or APIs, but with a key difference: in AWS, most services are automatically available once you have the right IAM permissions. In Azure, you need to explicitly register resource providers before you can create resources of that type in your subscription. It's a one-time setup that tells Azure "I want to be able to use Container Apps, Log Analytics, Key Vault and managed identities in this subscription." This registration is free and just enables the capability - you only pay when you actually create resources.
 
 Now register the required Azure resource providers (one-time setup):
 
@@ -106,56 +106,105 @@ az provider register --namespace Microsoft.App
 # Register Log Analytics provider
 az provider register --namespace Microsoft.OperationalInsights
 
+# Register Key Vault and managed identity providers (for storing API keys securely)
+az provider register --namespace Microsoft.KeyVault
+az provider register --namespace Microsoft.ManagedIdentity
+
 # Check registration status (should show "Registered")
 az provider show --namespace Microsoft.App --query "registrationState" -o tsv
 az provider show --namespace Microsoft.OperationalInsights --query "registrationState" -o tsv
+az provider show --namespace Microsoft.KeyVault --query "registrationState" -o tsv
+az provider show --namespace Microsoft.ManagedIdentity --query "registrationState" -o tsv
 ```
 
-⏳ **Wait for registration**: If either shows "Registering", wait 1-2 minutes and check again. Both must show "Registered" before proceeding.
+⏳ **Wait for registration**: If any shows "Registering", wait 1-2 minutes and check again. All four must show "Registered" before proceeding.
 
 ---
 
 ## Step 4: Deploy to Azure
 
-Now let's deploy everything with a single command:
+Deployment happens in three parts:
+
+1. **Create a Key Vault**: Azure's secure store for secrets like API keys
+2. **Store your API keys in the Key Vault**
+3. **Deploy everything else**: the registry, your Docker image and the Container App
+
+### Why Not Just Pass the Keys to Terraform?
+
+If Terraform is given your API keys, it records them in plain text in its state file (`terraform.tfstate`). Anyone who sees that file can read your keys. Instead, Terraform creates an empty Key Vault and tells the Container App *where* to find each key. You put the keys into the vault yourself with the Azure CLI, so Terraform never sees them. The Container App gets its own identity (a *managed identity*) that is only allowed to read secrets from this vault.
+
+All commands in this step are run from the `terraform/azure` directory.
+
+### Step 4a: Create the Key Vault
+
+Use Terraform's `-target` option to create just the Key Vault, plus the access rule that lets you store secrets in it:
 
 ```bash
-# Plan the deployment (see what will be created)
-terraform plan \
-  -var="openai_api_key=$OPENAI_API_KEY" \
-  -var="semgrep_app_token=$SEMGREP_APP_TOKEN"
+terraform apply -target="azurerm_key_vault_access_policy.deployer"
+```
+
+Type `yes` when prompted. Terraform will print a warning that "resource targeting is in effect": that's expected here, because we're deliberately creating only part of the infrastructure.
+
+### Step 4b: Store Your API Keys
+
+Look up the Key Vault's name (it ends in a random suffix to make it globally unique), then store both keys in it.
+
+On a Mac/Linux:
+
+```bash
+export KEY_VAULT=$(az keyvault list --resource-group cyber-analyzer-rg --query "[0].name" -o tsv)
+echo "Key Vault: $KEY_VAULT"
+
+az keyvault secret set --vault-name $KEY_VAULT --name openai-api-key --value "$OPENAI_API_KEY" --output none
+az keyvault secret set --vault-name $KEY_VAULT --name semgrep-app-token --value "$SEMGREP_APP_TOKEN" --output none
+```
+
+On a PC in PowerShell:
+
+```powershell
+$env:KEY_VAULT = az keyvault list --resource-group cyber-analyzer-rg --query "[0].name" -o tsv
+Write-Host "Key Vault: $env:KEY_VAULT"
+
+az keyvault secret set --vault-name $env:KEY_VAULT --name openai-api-key --value $env:OPENAI_API_KEY --output none
+az keyvault secret set --vault-name $env:KEY_VAULT --name semgrep-app-token --value $env:SEMGREP_APP_TOKEN --output none
+```
+
+Confirm both secrets are there (this lists their names, not their values):
+
+```bash
+az keyvault secret list --vault-name $KEY_VAULT --query "[].name" -o tsv
+```
+
+(On a PC, use `$env:KEY_VAULT` in place of `$KEY_VAULT`.) You should see `openai-api-key` and `semgrep-app-token`.
+
+### Step 4c: Deploy Everything Else
+
+Preview the plan:
+
+```bash
+terraform plan
 ```
 
 Review the plan output. You should see:
 - ✅ Azure Container Registry (ACR)
+- ✅ Docker image build and push
 - ✅ Log Analytics Workspace
 - ✅ Container App Environment
+- ✅ Managed identity for the app, with read access to the Key Vault
 - ✅ Container App
-- ✅ Docker image build and push
 
 If everything looks good, apply the changes:
 
-Om a Mac / Linux:
-
 ```bash
-# Deploy everything
-terraform apply \
-  -var="openai_api_key=$OPENAI_API_KEY" \
-  -var="semgrep_app_token=$SEMGREP_APP_TOKEN"
-```
-
-On PC in Powershell:
-
-```powershell
-terraform apply -var ("openai_api_key=" + $Env:OPENAI_API_KEY) -var ("semgrep_app_token=" + $Env:SEMGREP_APP_TOKEN)
+terraform apply
 ```
 
 Type `yes` when prompted. This will take 5-10 minutes as it:
 1. Creates the Azure Container Registry
 2. Builds your Docker image locally
 3. Pushes the image to ACR
-4. Creates the Container App infrastructure
-5. Deploys your application
+4. Creates the Container App infrastructure and its identity
+5. Deploys your application, which reads its API keys from the Key Vault
 
 **Important**: If you make code changes and redeploy, Terraform may not detect the changes automatically. If your updates don't appear, force a rebuild:
 
@@ -252,19 +301,9 @@ When you're done experimenting with Azure deployment, it's crucial to destroy al
 
 Run this command from the `terraform/azure` directory:
 
-For a Mac/Linux:
-
 ```bash
 # Destroy all resources created by Terraform
-terraform destroy \
-  -var="openai_api_key=$OPENAI_API_KEY" \
-  -var="semgrep_app_token=$SEMGREP_APP_TOKEN"
-```
-
-For a PC:
-
-```powershell
-terraform destroy -var ("openai_api_key=" + $Env:OPENAI_API_KEY) -var ("semgrep_app_token=" + $Env:SEMGREP_APP_TOKEN)
+terraform destroy
 ```
 
 Terraform will show you what will be destroyed. Review the list and type `yes` when prompted.
@@ -274,6 +313,8 @@ This will remove:
 - The Container App Environment  
 - The Container Registry and all images
 - The Log Analytics workspace
+- The Key Vault, including the API keys you stored in it
+- The app's managed identity
 - All associated configurations
 
 ### Verify Cleanup
@@ -315,6 +356,7 @@ az group delete --name cyber-analyzer-rg --yes
 - **Container Registry**: Basic tier (~$5/month, includes 10GB storage)
 - **Container App**: Pay-per-use, scales to zero (~$0 when not in use)
 - **Log Analytics**: 5GB free per month
+- **Key Vault**: Standard tier, ~$0.03 per 10,000 secret reads (effectively free here)
 - **Total estimated cost**: < $5/month for learning
 
 ### Architecture:
@@ -354,20 +396,25 @@ After making code changes:
 
 ```bash
 # Rebuild and redeploy
-terraform apply \
-  -var="openai_api_key=$OPENAI_API_KEY" \
-  -var="semgrep_app_token=$SEMGREP_APP_TOKEN" \
-  -var="docker_image_tag=v2"
+terraform apply -var="docker_image_tag=v2"
 ```
+
+### Change an API Key
+To replace a key (for example, if you rotate your OpenAI key), store the new value in the Key Vault with the same command as Step 4b; it becomes the new version of the secret. The Container App picks up new secret versions automatically, which can take up to 30 minutes. To use it straight away, restart the app's current revision:
+
+```bash
+az containerapp revision restart --name cyber-analyzer --resource-group cyber-analyzer-rg \
+  --revision $(az containerapp show --name cyber-analyzer --resource-group cyber-analyzer-rg --query properties.latestRevisionName -o tsv)
+```
+
+(On a PC, put the command on one line.) No Terraform changes are needed.
 
 ### Clean Up (Important for Cost Management!)
 When you're done with the lab:
 
 ```bash
 # Destroy all resources
-terraform destroy \
-  -var="openai_api_key=$OPENAI_API_KEY" \
-  -var="semgrep_app_token=$SEMGREP_APP_TOKEN"
+terraform destroy
 ```
 
 Type `yes` to confirm. This removes everything and stops all charges.
@@ -387,11 +434,29 @@ This means Azure resource providers aren't registered:
 # Register the required providers
 az provider register --namespace Microsoft.App
 az provider register --namespace Microsoft.OperationalInsights
+az provider register --namespace Microsoft.KeyVault
+az provider register --namespace Microsoft.ManagedIdentity
 
 # Wait for registration to complete
 az provider show --namespace Microsoft.App --query "registrationState" -o tsv
 ```
-Re-run `terraform apply` once both show "Registered".
+Re-run `terraform apply` once all of them show "Registered".
+
+### "Forbidden" or "does not have secrets set permission" when storing keys (Step 4b)
+- Make sure Step 4a finished successfully: it creates the access rule that lets you store secrets
+- Make sure you're logged in as the same account that ran Terraform: `az account show`
+- Re-run Step 4a, then try Step 4b again
+
+### Container App fails to start, or errors mention Key Vault secrets
+- The keys must be in the Key Vault *before* Step 4c. Check: `az keyvault secret list --vault-name $KEY_VAULT --query "[].name" -o tsv`
+- If a secret is missing, store it (Step 4b) and run `terraform apply` again
+
+### "Vault name already exists" or "soft-deleted vault" errors
+Deleted Key Vaults are kept for a few days. Terraform purges the vault on `terraform destroy`, but if a destroy was interrupted, purge it yourself and try again:
+```bash
+az keyvault list-deleted --query "[].name" -o tsv
+az keyvault purge --name <vault-name-from-the-list>
+```
 
 ### "Login server could not be found"
 - Run `az login` again
@@ -425,7 +490,7 @@ terraform workspace select azure
 - Azure Container Apps for serverless containers
 - Azure Container Registry for image storage
 - Terraform workspaces for environment management
-- Environment variable management in cloud deployments
+- Storing API keys in Azure Key Vault and reading them with a managed identity
 - Cost-effective cloud architecture patterns
 
 **Coming up next:** We'll deploy the same application to Google Cloud Platform using Cloud Run and compare the two approaches!

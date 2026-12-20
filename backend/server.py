@@ -20,6 +20,22 @@ from limits import DailyLimit, RateLimiter, client_ip_from_headers, env_int
 
 load_dotenv(override=True)
 
+
+def clean_secret_env_vars() -> None:
+    """Strip stray whitespace from the API keys.
+
+    Keys stored in a cloud secret store can pick up a trailing newline (for example when
+    piped in from PowerShell), which would make every OpenAI or Semgrep call fail to
+    authenticate.
+    """
+    for name in ("OPENAI_API_KEY", "SEMGREP_APP_TOKEN"):
+        value = os.environ.get(name)
+        if value is not None:
+            os.environ[name] = value.strip()
+
+
+clean_secret_env_vars()
+
 # Cost protection: the deployed URL is public and every analysis is a paid OpenAI call.
 # See limits.py for details; set any of these environment variables to 0 to disable that limit.
 MAX_CODE_CHARS = env_int("MAX_CODE_CHARS", 20_000)
