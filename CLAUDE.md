@@ -48,6 +48,18 @@ Cybersecurity Analyzer - A web application for analyzing source code in 17 langu
 - **History**: Previously used the standalone `semgrep-mcp` package via `uvx --with mcp==1.12.2`, because semgrep-mcp v0.4.1 broke with MCP 1.12.3 (FastMCP dropped the `version` constructor parameter). That approach has been replaced.
 - `mcp==1.12.2` is still pinned in `pyproject.toml`; it may no longer be required now that the standalone package isn't used
 
+### Cost Protection (December 2026)
+- The deployed URL is public and every analysis is a paid OpenAI call, so `/api/analyze` enforces in-memory limits (`backend/limits.py`), each configurable by environment variable (0 disables):
+  - `MAX_CODE_CHARS` (default 20,000): larger submissions get HTTP 413
+  - `RATE_LIMIT_PER_HOUR` (default 10): per visitor IP, sliding window, HTTP 429
+  - `DAILY_ANALYSIS_LIMIT` (default 200): all visitors combined, resets at midnight UTC, HTTP 429
+  - `MAX_CONCURRENT_ANALYSES` (default 2): extra requests get HTTP 503 instead of queueing
+- The agent run is capped at `AGENT_MAX_TURNS = 6` (normally ~3 turns are needed)
+- Refused requests never use up quota (all checks pass before anything is counted)
+- Visitor IP is the **last** `X-Forwarded-For` entry (appended by the Cloud Run / Container Apps proxy; earlier entries are client-controlled), or the socket address locally
+- Counters are per container and reset on restart or scale-to-zero; fine with max 1 instance, but the real backstop is a spending limit on the OpenAI account, which the guides tell students to set (`week3/day1.part0.md`)
+- The limits are not yet exposed as Terraform variables; to change them in the cloud, add `env` blocks in `terraform/azure/main.tf` / `terraform/gcp/main.tf`
+
 ## Development Setup
 
 ### Environment Variables
@@ -100,7 +112,7 @@ docker stop cyber-analyzer
 ## Testing & Quality
 - Run `npm run lint` in frontend for linting
 - Run `npx tsc --noEmit` in frontend for type checking (there is no `typecheck` npm script)
-- Run `uv run --with pytest pytest` in backend for the unit tests (`backend/tests/`; currently language detection only). pytest is not a project dependency, so the Docker image is unaffected
+- Run `uv run --with pytest pytest` in backend for the unit tests (`backend/tests/`: language detection and usage limits, with the agent mocked out). pytest is not a project dependency, so the Docker image is unaffected
 - Backend uses `uv` for dependency management
 
 ## Future Considerations

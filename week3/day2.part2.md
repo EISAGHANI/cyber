@@ -295,6 +295,19 @@ You should see something like:
 2. You should see the Cybersecurity Analyzer interface
 3. Try uploading a Python file to verify it works end-to-end
 
+### Built-in Usage Limits
+
+Your app now has a public URL, and every analysis is a paid OpenAI call, so anyone who finds the URL could spend your credits. To make that harder, the backend applies these limits (see `backend/limits.py`):
+
+| Limit | Default | What visitors see when it's reached |
+|-------|---------|-------------------------------------|
+| Code size per analysis | 20,000 characters | "Code is too long…" |
+| Analyses per visitor (IP address) | 10 per hour | "Rate limit reached…" |
+| Analyses in total | 200 per day | "…reached its analysis limit for today…" |
+| Analyses running at once | 2 | "The analyzer is busy…" |
+
+The counters are kept in memory, so they reset whenever the container restarts or scales to zero. They're a first line of defence, not a guarantee, which is why the OpenAI spending limit from Day 1 Part 0 matters. If you haven't set one yet, do it now.
+
 ### Check Google Cloud Console
 In the Cloud Console (https://console.cloud.google.com):
 1. Select your project from the dropdown

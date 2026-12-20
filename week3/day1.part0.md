@@ -4,7 +4,7 @@ Welcome to Week 3 of AI in Production! Over the next two days, you'll deploy a r
 
 ## What You'll Build
 
-The **Cybersecurity Analyzer** is an AI-powered web application that analyzes Python code for security vulnerabilities. It combines:
+The **Cybersecurity Analyzer** is an AI-powered web application that analyzes code for security vulnerabilities in 17 languages, including Python, C#, JavaScript, TypeScript, Java and Go. It combines:
 - OpenAI's latest models for intelligent code analysis
 - Semgrep for static security scanning
 - A React/Next.js frontend
@@ -97,6 +97,8 @@ SEMGREP_APP_TOKEN=your-semgrep-token-here
 6. Save the file (`Cmd+S` on Mac, `Ctrl+S` on Windows/Linux)
 
 ⚠️ **Security Note**: The `.env` file is already in `.gitignore`, so it won't be committed to Git. Never share these keys publicly!
+
+💰 **Protect your OpenAI credits**: Later this week you'll deploy this app to a public URL, and every analysis costs OpenAI credits. Before you deploy, set a monthly spending limit on your OpenAI account: sign in at https://platform.openai.com, open **Settings**, and set a budget or usage limit (a few dollars is plenty for this course). The app has its own built-in usage limits too, but your OpenAI limit is the only one that is guaranteed to stop spending.
 
 ### Verify Your Keys
 
